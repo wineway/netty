@@ -23,12 +23,14 @@ import io.netty.channel.ChannelFuture;
 import io.netty.channel.ChannelHandlerContext;
 import io.netty.channel.ChannelInboundHandlerAdapter;
 import io.netty.channel.ChannelOption;
+import io.netty.channel.IoHandlerFactory;
 import io.netty.channel.MultiThreadIoEventLoopGroup;
 import io.netty.channel.socket.ChannelOutputShutdownException;
 import io.netty.channel.socket.DuplexChannel;
 import org.junit.jupiter.api.BeforeAll;
-import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
@@ -63,22 +65,25 @@ public class IoUringShutdownOutputDuringInFlightWriteTest {
         assumeTrue(IoUring.isAvailable());
     }
 
-    @Test
+    @ParameterizedTest
+    @ValueSource(booleans = { false, true })
     @Timeout(value = 60, unit = TimeUnit.SECONDS)
-    public void testCloseCompletesAfterShutdownOutputDuringInFlightWrite() throws Exception {
-        runTest(WriteMode.PLAIN);
+    public void testCloseCompletesAfterShutdownOutputDuringInFlightWrite(boolean sqPoll) throws Exception {
+        runTest(WriteMode.PLAIN, sqPoll);
     }
 
-    @Test
+    @ParameterizedTest
+    @ValueSource(booleans = { false, true })
     @Timeout(value = 60, unit = TimeUnit.SECONDS)
-    public void testCloseCompletesAfterShutdownOutputDuringInFlightZeroCopyWrite() throws Exception {
+    public void testCloseCompletesAfterShutdownOutputDuringInFlightZeroCopyWrite(boolean sqPoll) throws Exception {
         assumeTrue(IoUring.isSendZcSupported());
-        runTest(WriteMode.ZERO_COPY);
+        runTest(WriteMode.ZERO_COPY, sqPoll);
     }
 
-    private static void runTest(WriteMode writeMode) throws Exception {
-        MultiThreadIoEventLoopGroup serverGroup = new MultiThreadIoEventLoopGroup(1, IoUringIoHandler.newFactory());
-        MultiThreadIoEventLoopGroup clientGroup = new MultiThreadIoEventLoopGroup(1, IoUringIoHandler.newFactory());
+    private static void runTest(WriteMode writeMode, boolean sqPoll) throws Exception {
+        IoHandlerFactory factory = SqPollTest.newFactory(sqPoll);
+        MultiThreadIoEventLoopGroup serverGroup = new MultiThreadIoEventLoopGroup(1, factory);
+        MultiThreadIoEventLoopGroup clientGroup = new MultiThreadIoEventLoopGroup(1, factory);
 
         Channel serverChannel = null;
         Channel clientChannel = null;

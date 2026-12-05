@@ -97,6 +97,10 @@ import java.util.Set;
  *         Enable or disable the use of {@code IORING_SETUP_SINGLE_ISSUER}.
  *       </td>
  *     </tr>
+ *     <tr>
+ *       <td>{@link #setSqPoll}, {@link #setSqPollIdleMillis}</td>
+ *       <td>Request a kernel submission polling thread and configure its idle time.</td>
+ *     </tr>
  *   </tbody>
  * </table>
  */
@@ -109,6 +113,8 @@ public final class IoUringIoHandlerConfig {
     private int maxUnboundedWorker;
     private Set<IoUringBufferRingConfig> bufferRingConfigs;
     private boolean singleIssuer = true;
+    private boolean sqPoll;
+    private int sqPollIdleMillis;
 
     public IoUringIoHandlerConfig() { }
 
@@ -119,6 +125,8 @@ public final class IoUringIoHandlerConfig {
         this.maxUnboundedWorker = config.maxUnboundedWorker;
         this.bufferRingConfigs = config.bufferRingConfigs == null ? null : new HashSet<>(config.bufferRingConfigs);
         this.singleIssuer = config.singleIssuer;
+        this.sqPoll = config.sqPoll;
+        this.sqPollIdleMillis = config.sqPollIdleMillis;
     }
     /**
      * Return the ring size of the io_uring instance.
@@ -240,6 +248,37 @@ public final class IoUringIoHandlerConfig {
     public IoUringIoHandlerConfig setSingleIssuer(boolean singleIssuer) {
         this.singleIssuer = singleIssuer;
         return this;
+    }
+
+    /**
+     * Request a kernel submission polling thread per ring. While active, the thread consumes CPU to pick up
+     * submissions without a system call. Disabled by default. If the kernel or permissions do not support
+     * submission polling, the handler logs a warning and creates an ordinary ring.
+     * @param sqPoll whether to request submission polling
+     * @return this configuration
+     */
+    public IoUringIoHandlerConfig setSqPoll(boolean sqPoll) {
+        this.sqPoll = sqPoll;
+        return this;
+    }
+
+    /**
+     * Set how long the submission polling thread polls an idle queue before going to sleep.
+     * Only used when submission polling is enabled.
+     * @param sqPollIdleMillis idle time in milliseconds, or zero for the kernel default
+     * @return this configuration
+     */
+    public IoUringIoHandlerConfig setSqPollIdleMillis(int sqPollIdleMillis) {
+        this.sqPollIdleMillis = ObjectUtil.checkPositiveOrZero(sqPollIdleMillis, "sqPollIdleMillis");
+        return this;
+    }
+
+    boolean sqPoll() {
+        return sqPoll;
+    }
+
+    int sqPollIdleMillis() {
+        return sqPollIdleMillis;
     }
 
     /**

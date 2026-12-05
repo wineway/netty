@@ -143,9 +143,7 @@ public final class IoUringSocketChannel extends AbstractIoUringStreamChannel imp
             if (!IoUring.isSendmsgZcSupported() || threshold == IoUringSocketChannelConfig.DISABLE_WRITE_ZERO_COPY) {
                 return super.scheduleWriteMultiple(in);
             }
-            IoUringIoHandler handler = registration().attachment();
-
-            IovArray iovArray = handler.iovArray();
+            IovArray iovArray = writeIovArray();
             int offset = iovArray.count();
             if (zeroCopyBatch == null) {
                 zeroCopyBatch = new ZeroCopyBatch();

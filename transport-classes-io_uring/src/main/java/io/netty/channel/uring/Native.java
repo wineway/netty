@@ -17,6 +17,7 @@ package io.netty.channel.uring;
 
 import io.netty.channel.DefaultFileRegion;
 import io.netty.channel.unix.Buffer;
+import io.netty.channel.unix.Errors;
 import io.netty.util.internal.ObjectUtil;
 import io.netty.util.internal.logging.InternalLogger;
 import io.netty.util.internal.logging.InternalLoggerFactory;
@@ -222,6 +223,7 @@ final class Native {
     static final int IORING_CQE_F_BUF_MORE = 1 << 4;
     static final int IORING_CQE_F_SKIP = 1 << 5;
     static final int IORING_CQE_F_32 = 1 << 15;
+    static final int IORING_SETUP_SQPOLL = 1 << 1;
     static final int IORING_SETUP_CQSIZE = 1 << 3;
     static final int IORING_SETUP_CLAMP = 1 << 4;
 
@@ -253,6 +255,8 @@ final class Native {
 
     static final int IORING_FEAT_NODROP = 1 << 1;
     static final int IORING_FEAT_SUBMIT_STABLE = 1 << 2;
+    static final int IORING_FEAT_SQPOLL_NONFIXED = 1 << 7;
+    static final int IORING_FEAT_EXT_ARG = 1 << 8;
     static final int IORING_FEAT_RECVSEND_BUNDLE = 1 << 14;
     static final int IORING_FEAT_NO_IOWAIT = 1 << 17;
 
@@ -317,6 +321,8 @@ final class Native {
     }
 
     static final int IORING_ENTER_GETEVENTS = NativeStaticallyReferencedJniMethods.ioringEnterGetevents();
+    static final int IORING_ENTER_SQ_WAKEUP = 1 << 1;
+    static final int IORING_ENTER_SQ_WAIT = 1 << 2;
     static final int IORING_ENTER_REGISTERED_RING = 1 << 4;
     static final int IORING_ENTER_NO_IOWAIT = 1 << 7;
     static final int IOSQE_ASYNC = NativeStaticallyReferencedJniMethods.iosqeAsync();
@@ -402,10 +408,35 @@ final class Native {
     }
 
     static RingBuffer createRingBuffer(int ringSize, int cqeSize, int setupFlags) {
+        return createRingBuffer(ringSize, cqeSize, setupFlags, -1);
+    }
+
+    static RingBuffer createRingBuffer(int ringSize, int cqeSize, int setupFlags, int sqPollIdleMillis) {
         ObjectUtil.checkPositive(ringSize, "ringSize");
         ObjectUtil.checkPositive(cqeSize, "cqeSize");
-        long[] values = ioUringSetup(ringSize, cqeSize, setupFlags);
-        assert values.length == 20;
+        long[] values = new long[20];
+        if (sqPollIdleMillis >= 0 && IoUring.SQPOLL_FEATURES_SUPPORTED) {
+            int pollFlags = (setupFlags & ~(IORING_SETUP_DEFER_TASKRUN | IORING_SETUP_TASKRUN_FLAG)) |
+                    IORING_SETUP_SQPOLL;
+            int err = ioUringSetup(ringSize, cqeSize, pollFlags, sqPollIdleMillis, values);
+            if (err == 0) {
+                setupFlags = pollFlags;
+            } else {
+                IOException cause = Errors.newIOException("io_uring_setup(SQPOLL)", err);
+                try {
+                    ioUringSetup(ringSize, cqeSize, setupFlags, -1, values);
+                } catch (RuntimeException failure) {
+                    failure.addSuppressed(cause);
+                    throw failure;
+                }
+                logger.warn("Using an ordinary io_uring ring because SQPOLL setup failed", cause);
+            }
+        } else {
+            ioUringSetup(ringSize, cqeSize, setupFlags, -1, values);
+            if (sqPollIdleMillis >= 0) {
+                logger.warn("Using an ordinary io_uring ring: SQPOLL requires SQPOLL_NONFIXED and EXT_ARG");
+            }
+        }
         long cqkhead = values[0];
         long cqktail = values[1];
         int cqringMask = (int) values[2];
@@ -455,7 +486,7 @@ final class Native {
                 Buffer.wrapMemoryAddressWithNativeOrder(sqArrayAddress, sqringEntries * SubmissionQueue.SQE_SIZE),
                 sqringSize,
                 sqringAddress,
-                sqringFd);
+                sqringFd, (setupFlags & IORING_SETUP_SQPOLL) != 0);
         return new RingBuffer(submissionQueue, completionQueue, (int) values[19]);
     }
 
@@ -614,7 +645,8 @@ final class Native {
 
     static native boolean ioUringSetupSupportsFlags(int setupFlags);
     static native boolean isUnixDomainSocketInqSupported();
-    private static native long[] ioUringSetup(int entries, int cqeSize, int setupFlags);
+    private static native int ioUringSetup(int entries, int cqeSize, int setupFlags, int sqPollIdleMillis,
+                                           long[] values);
 
     static IoUringProbe ioUringProbe(int ringfd) {
         int[] values = ioUringProbe0(ringfd);
@@ -633,6 +665,8 @@ final class Native {
     static native int ioUringUnRegisterBufRing(int ringFd, long ioUringBufRingAddr, int entries, short bufferGroupId);
     static native int ioUringBufRingSize(int entries);
     static native int ioUringEnter(int ringFd, int toSubmit, int minComplete, int flags);
+
+    static native int ioUringWait(int ringFd, int flags, long timeoutNanos);
 
     static native void eventFdWrite(int fd, long value);
 

@@ -33,8 +33,9 @@ import io.netty.channel.socket.SocketProtocolFamily;
 import io.netty.util.NetUtil;
 import io.netty.util.concurrent.ThreadAwareExecutor;
 import org.junit.jupiter.api.BeforeAll;
-import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import java.net.InetSocketAddress;
 import java.util.ArrayList;
@@ -59,11 +60,13 @@ public class IoUringDatagramHardlinkTest {
         assumeTrue(IoUring.isAvailable());
     }
 
-    @Test
-    public void testRecvmmsgHardlinkOrder() throws Exception {
+    @ParameterizedTest
+    @ValueSource(booleans = { false, true })
+    public void testRecvmmsgHardlinkOrder(boolean sqPoll) throws Exception {
         CompletionRecorder recorder = new CompletionRecorder();
+        IoHandlerFactory delegate = SqPollTest.newFactory(sqPoll);
         IoHandlerFactory factory = executor -> new RecordingIoUringIoHandler(
-                IoUringIoHandler.newFactory().newHandler(executor), recorder);
+                delegate.newHandler(executor), recorder);
         MultiThreadIoEventLoopGroup group = new MultiThreadIoEventLoopGroup(1, factory);
         Channel receiver = null;
         Channel sender = null;
@@ -108,11 +111,13 @@ public class IoUringDatagramHardlinkTest {
         }
     }
 
-    @Test
-    public void testClosePendingRecvmmsgHardlink() throws Exception {
+    @ParameterizedTest
+    @ValueSource(booleans = { false, true })
+    public void testClosePendingRecvmmsgHardlink(boolean sqPoll) throws Exception {
         CompletionRecorder recorder = new CompletionRecorder();
+        IoHandlerFactory delegate = SqPollTest.newFactory(sqPoll);
         IoHandlerFactory factory = executor -> new RecordingIoUringIoHandler(
-                IoUringIoHandler.newFactory().newHandler(executor), recorder);
+                delegate.newHandler(executor), recorder);
         MultiThreadIoEventLoopGroup group = new MultiThreadIoEventLoopGroup(1, factory);
         Channel receiver = null;
         Channel sender = null;

@@ -191,12 +191,27 @@ static jint netty_io_uring_enter(JNIEnv *env, jclass class1, jint ring_fd, jint 
     int result;
     int err;
     do {
-        result = sys_io_uring_enter(ring_fd, to_submit, min_complete, flags, NULL);
+        result = sys_io_uring_enter(ring_fd, to_submit, min_complete, flags, NULL, _NSIG / 8);
         if (result >= 0) {
             return result;
         }
     } while ((err = errno) == EINTR);
     return -err;
+}
+
+static jint netty_io_uring_wait(JNIEnv *env, jclass clazz, jint ring_fd, jint flags, jlong timeoutNanos) {
+    // The kernel timespec always has two 64-bit fields, including on 32-bit userspace.
+    const struct { __s64 tv_sec; __s64 tv_nsec; } ts = {
+        timeoutNanos / 1000000000, timeoutNanos % 1000000000
+    };
+    struct io_uring_getevents_arg arg = { .ts = (__u64) (uintptr_t) &ts };
+    int ret = sys_io_uring_enter(ring_fd, 0, 1, flags | IORING_ENTER_GETEVENTS | IORING_ENTER_EXT_ARG,
+                                 &arg, sizeof(arg));
+    // Return control to the event loop to recheck its deadline and CQ on interruption or timeout.
+    if (ret < 0 && errno != EINTR && errno != ETIME) {
+        return -errno;
+    }
+    return 0;
 }
 
 static jstring netty_io_uring_kernel_version(JNIEnv* env, jclass clazz) {
@@ -361,25 +376,28 @@ cleanup:
     return array;
 }
 
-static jlongArray netty_io_uring_setup(JNIEnv *env, jclass clazz, jint entries, jint cqSize, jint setupFlags) {
+static jint netty_io_uring_setup(JNIEnv *env, jclass clazz, jint entries, jint cqSize, jint setupFlags,
+                                 jint sqPollIdleMillis, jlongArray array) {
     struct io_uring_params p;
     memset(&p, 0, sizeof(p));
 
     p.flags = (__u32) setupFlags;
+    if (sqPollIdleMillis >= 0) {
+        p.sq_thread_idle = (__u32) sqPollIdleMillis;
+    }
 
     if (setupFlags & IORING_SETUP_CQSIZE) {
         p.cq_entries = (__u32) cqSize;
     }
 
-    jlongArray array = (*env)->NewLongArray(env, 20);
-    if (array == NULL) {
-        // This will put an OOME on the stack
-        return NULL;
-    }
-
     int ring_fd = sys_io_uring_setup((int)entries, &p);
 
     if (ring_fd < 0) {
+        // Only an opt-in SQPOLL attempt may return a recoverable setup error.
+        if (sqPollIdleMillis >= 0 &&
+                (errno == EPERM || errno == EACCES || errno == EINVAL || errno == EOPNOTSUPP)) {
+            return -errno;
+        }
         if (errno == ENOMEM) {
             netty_unix_errors_throwRuntimeExceptionErrorNo(env,
                 "failed to allocate memory for io_uring ring; "
@@ -387,7 +405,7 @@ static jlongArray netty_io_uring_setup(JNIEnv *env, jclass clazz, jint entries, 
         } else {
             netty_unix_errors_throwRuntimeExceptionErrorNo(env, "failed to create io_uring ring fd: ", errno);
         }
-        return NULL;
+        return 0;
     }
 
     struct io_uring io_uring_ring;
@@ -398,7 +416,7 @@ static jlongArray netty_io_uring_setup(JNIEnv *env, jclass clazz, jint entries, 
         // Close ring fd before return.
         close(ring_fd);
         netty_unix_errors_throwRuntimeExceptionErrorNo(env, "failed to mmap io_uring ring buffer: ", -ret);
-        return NULL;
+        return 0;
     }
 
     if (!(p.flags & IORING_SETUP_NO_SQARRAY)) {
@@ -440,7 +458,7 @@ static jlongArray netty_io_uring_setup(JNIEnv *env, jclass clazz, jint entries, 
 
     jlong features = (jlong) p.features;
     (*env)->SetLongArrayRegion(env, array, 19, 1, &features);
-    return array;
+    return 0;
 }
 
 static jint netty_io_uring_register_iowq_max_workers(JNIEnv *env, jclass clazz, jint ringFd, jint maxBoundedValue, jint maxUnboundedValue) {
@@ -913,7 +931,7 @@ static const JNINativeMethod method_table[] = {
     {"ioUringSetupSupportsFlags", "(I)Z", (void *) netty_io_uring_setup_supports_flags },
     {"isUnixDomainSocketInqSupported", "()Z",
         (void *) netty_io_uring_is_unix_domain_socket_inq_supported },
-    {"ioUringSetup", "(III)[J", (void *) netty_io_uring_setup},
+    {"ioUringSetup", "(IIII[J)I", (void *) netty_io_uring_setup},
     {"ioUringRegisterIoWqMaxWorkers","(III)I", (void*) netty_io_uring_register_iowq_max_workers },
     {"ioUringRegisterEnableRings","(I)I", (void*) netty_io_uring_register_enable_rings },
     {"ioUringRegisterRingFds","(I)I", (void*) netty_io_uring_register_ring_fds },
@@ -921,6 +939,7 @@ static const JNINativeMethod method_table[] = {
     {"ioUringExit", "(JIJIJIII)V", (void *) netty_io_uring_ring_buffer_exit},
     {"createFile", "(Ljava/lang/String;)I", (void *) netty_create_file},
     {"ioUringEnter", "(IIII)I", (void *) netty_io_uring_enter},
+    {"ioUringWait", "(IIJ)I", (void *) netty_io_uring_wait},
     {"blockingEventFd", "()I", (void *) netty_epoll_native_blocking_event_fd},
     {"eventFdWrite", "(IJ)V", (void *) netty_io_uring_eventFdWrite },
     {"close", "(I)I", (void *) netty_io_uring_close },

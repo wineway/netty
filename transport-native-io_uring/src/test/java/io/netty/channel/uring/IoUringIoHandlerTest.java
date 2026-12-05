@@ -25,10 +25,15 @@ import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
 import org.junit.jupiter.api.condition.DisabledIf;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 
 
+import static org.assertj.core.api.Assertions.assertThat;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -262,5 +267,49 @@ public class IoUringIoHandlerTest {
 
     private static boolean setUpCQSizeUnavailable() {
         return !IoUring.isSetupCqeSizeSupported();
+    }
+
+    @ParameterizedTest
+    @ValueSource(ints = { 1, 2, 4 })
+    @Timeout(20)
+    public void sqPollFactorySnapshotAndShutdown(int size) throws Exception {
+        IoUringIoHandlerConfig config = new IoUringIoHandlerConfig().setRingSize(size)
+                .setSqPoll(true).setSqPollIdleMillis(1).setSingleIssuer(false);
+        IoHandlerFactory factory = IoUringIoHandler.newFactory(config);
+        config.setSqPoll(false).setSingleIssuer(true);
+        boolean supported = IoUring.SQPOLL_FEATURES_SUPPORTED &&
+                Native.ioUringSetupSupportsFlags(Native.IORING_SETUP_SQPOLL);
+        IoUringIoHandler handler = (IoUringIoHandler) factory.newHandler(new ThreadAwareExecutor() {
+            @Override
+            public boolean isExecutorThread(Thread thread) {
+                return false;
+            }
+
+            @Override
+            public void execute(Runnable command) {
+                command.run();
+            }
+        });
+        ExecutorService firstThread = Executors.newSingleThreadExecutor();
+        try {
+            firstThread.submit(() -> {
+                handler.initialize();
+                runOnceWithoutBlocking(handler);
+            }).get();
+        } finally {
+            firstThread.shutdown();
+        }
+        // Resume on this thread, including registering its ring fd for subsequent enter calls.
+        handler.initialize();
+        try {
+            assertThat(factory.isChangingThreadSupported()).isTrue();
+            assertThat(handler.isSqPoll()).isEqualTo(supported);
+            handler.wakeup();
+            handler.prepareToDestroy();
+            handler.prepareToDestroy();
+        } finally {
+            handler.destroy();
+        }
+        assertThat(handler.isEventFdReadPending()).isFalse();
     }
 }

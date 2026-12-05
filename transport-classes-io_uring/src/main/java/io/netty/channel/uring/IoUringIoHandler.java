@@ -73,6 +73,7 @@ public final class IoUringIoHandler implements IoHandler {
     private final long timeoutMemoryAddress;
     private final IoUringSharedIovArray iovArray;
     private long eventfdReadSubmitted;
+    private long finalDrainToken;
     private boolean eventFdClosing;
     private volatile boolean shuttingDown;
     private boolean closeCompleted;
@@ -107,7 +108,8 @@ public final class IoUringIoHandler implements IoHandler {
             setupFlags |= Native.IORING_SETUP_CQSIZE;
             cqSize = config.getCqSize();
         }
-        this.ringBuffer = Native.createRingBuffer(config.getRingSize(), cqSize, setupFlags);
+        this.ringBuffer = Native.createRingBuffer(config.getRingSize(), cqSize, setupFlags,
+                config.sqPoll() ? config.sqPollIdleMillis() : -1);
         if (IoUring.isRegisterIowqMaxWorkersSupported() && config.needRegisterIowqMaxWorker()) {
             int maxBoundedWorker = Math.max(config.getMaxBoundedWorker(), 0);
             int maxUnboundedWorker = Math.max(config.getMaxUnboundedWorker(), 0);
@@ -143,10 +145,21 @@ public final class IoUringIoHandler implements IoHandler {
         eventfdReadBufCleanable = Buffer.allocateDirectBufferWithNativeOrder(Long.BYTES);
         eventfdReadBuf = eventfdReadBufCleanable.buffer();
         eventfdReadBufAddress = Buffer.memoryAddress(eventfdReadBuf);
-        timeoutMemoryCleanable = Buffer.allocateDirectBufferWithNativeOrder(KERNEL_TIMESPEC_SIZE);
-        timeoutMemory = timeoutMemoryCleanable.buffer();
-        timeoutMemoryAddress = Buffer.memoryAddress(timeoutMemory);
-        iovArray = new IoUringSharedIovArray(IoUring.NUM_ELEMENTS_IOVEC);
+        if (isSqPoll()) {
+            timeoutMemoryCleanable = null;
+            timeoutMemory = null;
+            timeoutMemoryAddress = 0;
+            iovArray = null;
+        } else {
+            timeoutMemoryCleanable = Buffer.allocateDirectBufferWithNativeOrder(KERNEL_TIMESPEC_SIZE);
+            timeoutMemory = timeoutMemoryCleanable.buffer();
+            timeoutMemoryAddress = Buffer.memoryAddress(timeoutMemory);
+            iovArray = new IoUringSharedIovArray(IoUring.NUM_ELEMENTS_IOVEC);
+        }
+    }
+
+    boolean isSqPoll() {
+        return ringBuffer.ioUringSubmissionQueue().sqPoll;
     }
 
     @Override
@@ -173,7 +186,11 @@ public final class IoUringIoHandler implements IoHandler {
                 submitEventFdRead();
             }
             long timeoutNanos = context.deadlineNanos() == -1 ? -1 : context.delayNanos(System.nanoTime());
-            submitAndWaitWithTimeout(submissionQueue, false, timeoutNanos);
+            if (submissionQueue.sqPoll) {
+                submissionQueue.submitSqPoll(1, timeoutNanos);
+            } else {
+                submitAndWaitWithTimeout(submissionQueue, false, timeoutNanos);
+            }
         } else {
             // Even if we have some completions already pending we can still try to even fetch more.
             submitAndClearNow(submissionQueue);
@@ -196,7 +213,9 @@ public final class IoUringIoHandler implements IoHandler {
     int submitIfFullAndGetRemaining() {
         SubmissionQueue submissionQueue = ringBuffer.ioUringSubmissionQueue();
         if (submissionQueue.remaining() == 0) {
-            if (submitAndClearNow(submissionQueue) == 0) {
+            if (submissionQueue.sqPoll) {
+                submissionQueue.ensureSqPollSpace();
+            } else if (submitAndClearNow(submissionQueue) == 0) {
                 throw new IllegalStateException("Submission queue is full and no submissions were accepted");
             }
         }
@@ -205,7 +224,7 @@ public final class IoUringIoHandler implements IoHandler {
 
     private boolean needSubmit(int sqFlags) {
         SubmissionQueue submissionQueue = ringBuffer.ioUringSubmissionQueue();
-        return submissionQueue.count() > 0
+        return submissionQueue.count() > 0 || submissionQueue.needsWakeup(sqFlags)
                 || (sqFlags & (Native.IORING_SQ_CQ_OVERFLOW | Native.IORING_SQ_TASKRUN)) != 0;
     }
 
@@ -244,7 +263,9 @@ public final class IoUringIoHandler implements IoHandler {
 
         // Clear the iovArray as we can re-use it now as things are considered stable after submission:
         // See https://man7.org/linux/man-pages/man3/io_uring_prep_sendmsg.3.html
-        iovArray.clear();
+        if (iovArray != null) {
+            iovArray.clear();
+        }
         return submitted;
     }
 
@@ -294,6 +315,13 @@ public final class IoUringIoHandler implements IoHandler {
                 return false;
             }
             if (udata == RINGFD_TOKEN) {
+                return false;
+            }
+            if (finalDrainToken != 0 && udata == finalDrainToken) {
+                finalDrainToken = 0;
+                if (res < 0) {
+                    logger.warn("Final io_uring drain failed", Errors.newIOException("NOP", res));
+                }
                 return false;
             }
             if (udata >= 0) {
@@ -450,6 +478,54 @@ public final class IoUringIoHandler implements IoHandler {
         SubmissionQueue submissionQueue = ringBuffer.ioUringSubmissionQueue();
         CompletionQueue completionQueue = ringBuffer.ioUringCompletionQueue();
         drainEventFd();
+        if (submissionQueue.sqPoll) {
+            drainSqPoll(submissionQueue, completionQueue);
+        } else {
+            drainWithLinkedTimeout(submissionQueue, completionQueue);
+        }
+        for (IoUringBufferRing ioUringBufferRing : registeredIoUringBufferRing.values()) {
+            ioUringBufferRing.close();
+        }
+        completeRingClose();
+    }
+
+    private void drainSqPoll(SubmissionQueue submissionQueue, CompletionQueue completionQueue) {
+        try {
+            submissionQueue.ensureSqPollSpace();
+            finalDrainToken = pendingOps.nextToken();
+            submissionQueue.addNop((byte) Native.IOSQE_IO_DRAIN, finalDrainToken);
+            long deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(200);
+            submissionQueue.submit();
+            for (;;) {
+                processCompletionsAndHandleOverflow(submissionQueue, completionQueue, completionCallback);
+                long remaining = deadline - System.nanoTime();
+                if (finalDrainToken == 0 || remaining <= 0) {
+                    break;
+                }
+                submissionQueue.submitSqPoll(1, remaining);
+            }
+        } catch (UncheckedIOException e) {
+            logger.warn("Failed to wait for final io_uring drain", e);
+            completionQueue.process(completionCallback);
+        }
+        // Expiry only ends the wait for the NOP. Complete any operations which still own native memory,
+        // including writes for which only the zero-copy notification remains.
+        while (hasOutstandingCompletions()) {
+            submissionQueue.submitAndGet();
+            processCompletionsAndHandleOverflow(submissionQueue, completionQueue, completionCallback);
+        }
+    }
+
+    private boolean hasOutstandingCompletions() {
+        for (DefaultIoUringIoRegistration registration : registrations.values()) {
+            if (registration.outstandingCompletions != 0) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private void drainWithLinkedTimeout(SubmissionQueue submissionQueue, CompletionQueue completionQueue) {
         if (submissionQueue.remaining() < 2) {
             // We need to submit 2 linked operations. Since they are linked, we cannot allow a submit-call to
             // separate them. We don't have enough room (< 2) in the queue, so we submit now to make more room.
@@ -465,10 +541,6 @@ public final class IoUringIoHandler implements IoHandler {
         // ... but only wait for 200 milliseconds on this
         submitAndWaitWithTimeout(submissionQueue, true, TimeUnit.MILLISECONDS.toNanos(200));
         completionQueue.process(completionCallback);
-        for (IoUringBufferRing ioUringBufferRing : registeredIoUringBufferRing.values()) {
-            ioUringBufferRing.close();
-        }
-        completeRingClose();
     }
 
     // We need to prevent the race condition where a wakeup event is submitted to a file descriptor that has
@@ -523,8 +595,10 @@ public final class IoUringIoHandler implements IoHandler {
             logger.warn("Failed to close eventfd", e);
         }
         eventfdReadBufCleanable.clean();
-        timeoutMemoryCleanable.clean();
-        iovArray.release();
+        if (timeoutMemoryCleanable != null) {
+            timeoutMemoryCleanable.clean();
+            iovArray.release();
+        }
     }
 
     @Override
@@ -621,8 +695,13 @@ public final class IoUringIoHandler implements IoHandler {
         }
 
         private void submitSlowPath0(IoUringIoOps ioOps, long token, long userData) {
+            SubmissionQueue submissionQueue = ringBuffer.ioUringSubmissionQueue();
+            if (submissionQueue.sqPoll) {
+                // A wait for SQ space may fail before this operation is enqueued.
+                submissionQueue.ensureSqPollSpace();
+            }
             pendingOps.registerNormal(token, id, ioOps.opcode(), userData);
-            ringBuffer.ioUringSubmissionQueue().enqueueSqe(ioOps.opcode(), ioOps.flags(), ioOps.ioPrio(),
+            submissionQueue.enqueueSqe(ioOps.opcode(), ioOps.flags(), ioOps.ioPrio(),
                     ioOps.fd(), ioOps.union1(), ioOps.union2(), ioOps.len(), ioOps.union3(), token,
                     ioOps.union4(), ioOps.personality(), ioOps.union5(), ioOps.union6()
             );
@@ -694,13 +773,14 @@ public final class IoUringIoHandler implements IoHandler {
 
         void handle(int res, int flags, byte op, long userData, ByteBuffer extraCqeData) {
             event.update(res, flags, op, userData, extraCqeData);
-            handle.handle(this, event);
-            // Only decrement outstandingCompletions if IORING_CQE_F_MORE is not set as otherwise we know that we will
-            // receive more completions for the initial request.
-            if ((flags & Native.IORING_CQE_F_MORE) == 0 && --outstandingCompletions == 0 && removeLater) {
-                // No more outstanding completions, remove the registration now.
-                removeLater = false;
-                remove();
+            try {
+                handle.handle(this, event);
+            } finally {
+                // Account for terminal completions even if the callback fails during shutdown.
+                if ((flags & Native.IORING_CQE_F_MORE) == 0 && --outstandingCompletions == 0 && removeLater) {
+                    removeLater = false;
+                    remove();
+                }
             }
         }
     }

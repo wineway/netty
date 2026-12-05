@@ -43,6 +43,7 @@ import io.netty.channel.unix.DomainSocketAddress;
 import io.netty.channel.unix.Errors;
 import io.netty.channel.unix.FileDescriptor;
 import io.netty.channel.unix.IovArray;
+import io.netty.channel.unix.Limits;
 import io.netty.channel.unix.UnixChannel;
 import io.netty.channel.unix.UnixChannelUtil;
 import io.netty.util.ReferenceCountUtil;
@@ -514,6 +515,7 @@ abstract class AbstractIoUringChannel extends AbstractChannel implements UnixCha
     }
 
     protected abstract class AbstractUringUnsafe extends AbstractUnsafe implements IoUringIoHandle {
+        private IovArray sqPollIovArray;
         private IoUringRecvByteAllocatorHandle allocHandle;
         private boolean closed;
         private boolean socketIsEmpty;
@@ -525,6 +527,20 @@ abstract class AbstractIoUringChannel extends AbstractChannel implements UnixCha
         // References retained before outbound messages are released. Non-null until the batch completes,
         // even when empty, so subsequent completions no longer consume the outbound queue.
         List<ReferenceCounted> retainedWriteBuffers;
+
+        final IovArray writeIovArray() {
+            IoUringIoHandler handler = registration().attachment();
+            if (!handler.isSqPoll()) {
+                return handler.iovArray();
+            }
+            // The poller may read the iovec after submit returns. Each stream has one primary write in flight.
+            if (sqPollIovArray == null) {
+                sqPollIovArray = new IovArray(Math.min(Limits.IOV_MAX, IoUring.NUM_ELEMENTS_IOVEC));
+            } else {
+                sqPollIovArray.clear();
+            }
+            return sqPollIovArray;
+        }
 
         final long submitWrite(IoUringIoOps ops) {
             long id = registration().submit(ops);
@@ -622,6 +638,10 @@ abstract class AbstractIoUringChannel extends AbstractChannel implements UnixCha
 
         @Override
         public void unregistered() {
+            if (sqPollIovArray != null) {
+                sqPollIovArray.release();
+                sqPollIovArray = null;
+            }
             freeMsgHdrArray();
             freeRemoteAddressMemory();
             assert retainedWriteBuffers == null;
@@ -1384,8 +1404,7 @@ abstract class AbstractIoUringChannel extends AbstractChannel implements UnixCha
            } else {
                // Use an iovec array for CompositeByteBuf and other buffers without a memory address.
                // If the shared IovArray has not enough space, the rest is sent after connect.
-               IoUringIoHandler handler = registration().attachment();
-               IovArray iovArray = handler.iovArray();
+               IovArray iovArray = writeIovArray();
                int iovOffset = iovArray.count();
                iovArray.processMessage(initialData);
                long iovArrayAddress = iovArray.memoryAddress(iovOffset);

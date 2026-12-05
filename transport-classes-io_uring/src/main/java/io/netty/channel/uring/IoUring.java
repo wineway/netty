@@ -42,6 +42,7 @@ public final class IoUring {
     private static final boolean IORING_POLL_ADD_MULTISHOT_SUPPORTED;
     private static final boolean IORING_REGISTER_IOWQ_MAX_WORKERS_SUPPORTED;
     private static final boolean IORING_SETUP_SUBMIT_ALL_SUPPORTED;
+    static final boolean SQPOLL_FEATURES_SUPPORTED;
     private static final boolean IORING_SETUP_CQE_MIXED_SUPPORTED;
     private static final boolean IORING_SETUP_CQ_SIZE_SUPPORTED;
     private static final boolean IORING_SETUP_SINGLE_ISSUER_SUPPORTED;
@@ -78,6 +79,7 @@ public final class IoUring {
         boolean pollAddMultishotSupported = false;
         boolean registerIowqWorkersSupported = false;
         boolean submitAllSupported = false;
+        boolean sqPollFeaturesSupported = false;
         boolean cqeMixedSupported = false;
         boolean setUpCqSizeSupported = false;
         boolean singleIssuerSupported = false;
@@ -115,6 +117,8 @@ public final class IoUring {
                         unixDomainSocketInqSupported = Native.isUnixDomainSocketInqSupported();
                         spliceSupported = Native.isSpliceSupported(ioUringProbe);
                         recvsendBundleSupported = (ringBuffer.features() & Native.IORING_FEAT_RECVSEND_BUNDLE) != 0;
+                        int sqPollFeatures = Native.IORING_FEAT_SQPOLL_NONFIXED | Native.IORING_FEAT_EXT_ARG;
+                        sqPollFeaturesSupported = (ringBuffer.features() & sqPollFeatures) == sqPollFeatures;
                         enterNoIoWaitSupported = (ringBuffer.features() & Native.IORING_FEAT_NO_IOWAIT) != 0;
                         sendZcSupported = Native.isSendZcSupported(ioUringProbe);
                         sendmsgZcSupported =  Native.isSendmsgZcSupported(ioUringProbe);
@@ -167,6 +171,7 @@ public final class IoUring {
         IORING_POLL_ADD_MULTISHOT_SUPPORTED = pollAddMultishotSupported;
         IORING_REGISTER_IOWQ_MAX_WORKERS_SUPPORTED = registerIowqWorkersSupported;
         IORING_SETUP_SUBMIT_ALL_SUPPORTED = submitAllSupported;
+        SQPOLL_FEATURES_SUPPORTED = sqPollFeaturesSupported;
         IORING_SETUP_CQE_MIXED_SUPPORTED = cqeMixedSupported;
         IORING_SETUP_CQ_SIZE_SUPPORTED = setUpCqSizeSupported;
         IORING_SETUP_SINGLE_ISSUER_SUPPORTED = singleIssuerSupported;

@@ -20,6 +20,10 @@ import io.netty.channel.IoOps;
 /**
  * {@link IoOps} for implementation for
  * <a href="https://github.com/axboe/liburing/blob/liburing-2.8/src/include/liburing.h">Io_uring</a>.
+ * With submission polling the kernel can read submission metadata after the submitting thread returns.
+ * Keep native addresses valid until the original operation completes, including its last CQE for multishot
+ * operations. A cancellation request has its own CQE.
+ * Zero-copy sends may require retaining the payload until the notification CQE.
  */
 public final class IoUringIoOps implements IoOps {
 

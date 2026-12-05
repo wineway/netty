@@ -63,29 +63,33 @@ final class SubmissionQueue {
     final int ringSize;
     final long ringAddress;
     final int ringFd;
+    final boolean sqPoll;
     int enterRingFd;
     private int enterFlags;
     private int head;
     private int tail;
+    private int publishedTail;
 
     private boolean closed;
 
     SubmissionQueue(ByteBuffer khead, ByteBuffer ktail, int ringMask, int ringEntries, ByteBuffer kflags,
                     ByteBuffer submissionQueueArray,
                     int ringSize, long ringAddress,
-                    int ringFd) {
+                    int ringFd, boolean sqPoll) {
         this.kHead = khead;
         this.kTail = ktail;
         this.submissionQueueArray = submissionQueueArray;
         this.ringSize = ringSize;
         this.ringAddress = ringAddress;
         this.ringFd = ringFd;
+        this.sqPoll = sqPoll;
         this.enterRingFd = ringFd;
         this.ringEntries = ringEntries;
         this.kflags = kflags;
         this.ringMask = ringMask;
         this.head = (int) INT_HANDLE.getVolatile(khead, 0);
         this.tail = (int) INT_HANDLE.getVolatile(ktail, 0);
+        publishedTail = tail;
     }
 
     int flags() {
@@ -137,8 +141,9 @@ final class SubmissionQueue {
         checkClosed();
         int pending = tail - head;
         if (pending == ringEntries) {
-            int submitted = submit();
-            if (submitted == 0) {
+            if (sqPoll) {
+                ensureSqPollSpace();
+            } else if (submit() == 0) {
                 // We have a problem, could not submit to make more room in the ring
                 throw new RuntimeException("SQ ring full and no submissions accepted");
             }
@@ -238,6 +243,9 @@ final class SubmissionQueue {
      */
     int submit() {
         checkClosed();
+        if (sqPoll) {
+            return submitSqPoll(0, -1);
+        }
         int submit = tail - head;
         return submit > 0 ? submit(submit, 0, 0) : 0;
     }
@@ -263,6 +271,9 @@ final class SubmissionQueue {
 
     private int submitAndGet0(int minComplete) {
         checkClosed();
+        if (sqPoll) {
+            return submitSqPoll(minComplete, -1);
+        }
         int submit = tail - head;
         if (submit > 0) {
             return submit(submit, minComplete, Native.IORING_ENTER_GETEVENTS);
@@ -285,6 +296,49 @@ final class SubmissionQueue {
             }
         }
         return ret;
+    }
+
+    void ensureSqPollSpace() {
+        assert sqPoll;
+        while (remaining() == 0) {
+            submit();
+            if (remaining() == 0) {
+                checkEnterResult(ioUringEnter0(0, 0, enterFlags | Native.IORING_ENTER_SQ_WAIT));
+            }
+        }
+    }
+
+    int submitSqPoll(int minComplete, long timeoutNanos) {
+        assert sqPoll;
+        checkClosed();
+        int count = tail - publishedTail;
+        if (count != 0) {
+            INT_HANDLE.setRelease(kTail, 0, tail);
+            publishedTail = tail;
+            // Pair with the polling thread's barrier before it goes to sleep.
+            VarHandle.fullFence();
+        }
+        int sqFlags = flags();
+        int wakeup = needsWakeup(sqFlags) ? Native.IORING_ENTER_SQ_WAKEUP : 0;
+        if (timeoutNanos >= 0) {
+            checkEnterResult(Native.ioUringWait(enterRingFd, enterFlags | wakeup, timeoutNanos));
+        } else if (minComplete > 0 || (sqFlags & (Native.IORING_SQ_CQ_OVERFLOW | Native.IORING_SQ_TASKRUN)) != 0) {
+            checkEnterResult(ioUringEnter0(0, minComplete, enterFlags | wakeup | Native.IORING_ENTER_GETEVENTS));
+        } else if (wakeup != 0) {
+            checkEnterResult(ioUringEnter0(0, 0, enterFlags | wakeup));
+        }
+        return count;
+    }
+
+    boolean needsWakeup(int sqFlags) {
+        return sqPoll && (sqFlags & Native.IORING_SQ_NEED_WAKEUP) != 0 &&
+                publishedTail != (int) INT_HANDLE.getAcquire(kHead, 0);
+    }
+
+    private static void checkEnterResult(int result) {
+        if (result < 0) {
+            throw new UncheckedIOException(Errors.newIOException("io_uring_enter", result));
+        }
     }
 
     private int ioUringEnter(int toSubmit, int minComplete, int flags) {
@@ -322,10 +376,13 @@ final class SubmissionQueue {
     }
 
     public int count() {
-        return tail - head;
+        return tail - (sqPoll ? publishedTail : head);
     }
 
     public int remaining() {
-        return ringEntries - count();
+        if (sqPoll && !closed) {
+            head = (int) INT_HANDLE.getAcquire(kHead, 0);
+        }
+        return ringEntries - (tail - head);
     }
 }

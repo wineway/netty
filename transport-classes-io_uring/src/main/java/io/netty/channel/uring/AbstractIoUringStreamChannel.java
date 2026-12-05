@@ -327,9 +327,7 @@ abstract class AbstractIoUringStreamChannel extends AbstractIoUringChannel imple
             assert writeId == 0;
 
             int fd = fd().intValue();
-            IoRegistration registration = registration();
-            IoUringIoHandler handler = registration.attachment();
-            IovArray iovArray = handler.iovArray();
+            IovArray iovArray = writeIovArray();
             int offset = iovArray.count();
 
             try {

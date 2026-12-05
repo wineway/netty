@@ -71,11 +71,13 @@ public class IoUringSendmsgZCIovTest {
         assumeTrue(IoUring.isSendmsgZcSupported());
     }
 
-    @Test
-    public void testSendmsgZcPollutesNextWritev() throws Exception {
+    @ParameterizedTest
+    @ValueSource(booleans = { false, true })
+    public void testSendmsgZcPollutesNextWritev(boolean sqPoll) throws Exception {
         ArrayList<IoUringIoOps> ioOps = new ArrayList<>();
+        IoHandlerFactory delegate = SqPollTest.newFactory(sqPoll);
         IoHandlerFactory factory = executor ->
-            new RecordingIoUringIoHandler(IoUringIoHandler.newFactory().newHandler(executor), ioOps);
+            new RecordingIoUringIoHandler(delegate.newHandler(executor), ioOps);
         MultiThreadIoEventLoopGroup ioEventLoopGroup = new MultiThreadIoEventLoopGroup(1, factory);
         try {
             prepChannels(ioEventLoopGroup).join();
